@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IP Reverse Lookup</title>
+<style>
+  :root{--bg:#0b0e0c;--fg:#d8e6da;--dim:#5f7a66;--acc:#4ade80;--line:#1e2a22}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:var(--bg);color:var(--fg);
+       font:14px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;padding:32px 20px}
+  .wrap{max-width:760px;margin:0 auto}
+  h1{font-size:16px;font-weight:600;letter-spacing:.08em;color:var(--acc);margin:0 0 4px}
+  .sub{color:var(--dim);font-size:12px;margin-bottom:24px}
+  .row{display:flex;gap:8px}
+  input{flex:1;background:#0f1512;border:1px solid var(--line);color:var(--fg);
+        padding:12px 14px;border-radius:6px;font:inherit;outline:none}
+  input:focus{border-color:var(--acc)}
+  button{background:var(--acc);color:#04120a;border:0;padding:12px 18px;border-radius:6px;
+         font:inherit;font-weight:700;cursor:pointer}
+  button.ghost{background:transparent;color:var(--dim);border:1px solid var(--line);font-weight:400}
+  button:disabled{opacity:.5;cursor:default}
+  .out{margin-top:20px;border:1px solid var(--line);border-radius:8px;overflow:hidden;display:none}
+  .out.on{display:block}
+  .head{padding:10px 14px;background:#0f1512;border-bottom:1px solid var(--line);
+        display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--dim)}
+  dl{margin:0;padding:14px}
+  dt{color:var(--dim);font-size:11px;letter-spacing:.06em;text-transform:uppercase;margin-top:10px}
+  dt:first-child{margin-top:0}
+  dd{margin:2px 0 0;word-break:break-all}
+  .big{font-size:15px;color:var(--acc)}
+  .none{color:var(--dim)}
+  .err{padding:14px;color:#fca5a5;border:1px solid #4c1d1d;background:#1a0f0f;
+       border-radius:8px;margin-top:20px;display:none;white-space:pre-wrap}
+  .err.on{display:block}
+  footer{margin-top:28px;color:var(--dim);font-size:11px;line-height:1.8}
+  a{color:var(--dim)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>IP REVERSE LOOKUP</h1>
+  <div class="sub">IPを貼ると逆引きホスト名と接続元の組織を調べます</div>
+
+  <div class="row">
+    <input id="ip" placeholder="例: 133.11.0.1 / 2001:db8::1" autocomplete="off" spellcheck="false">
+    <button id="go">調べる</button>
+    <button id="mine" class="ghost">自分のIP</button>
+  </div>
+
+  <div class="err" id="err"></div>
+
+  <div class="out" id="out">
+    <div class="head"><span id="q"></span><button class="ghost" id="copy" style="padding:4px 10px">コピー</button></div>
+    <dl id="body"></dl>
+  </div>
+
+  <footer>
+    PTRは DNS over HTTPS (Cloudflare) を、位置情報は ipwho.is を使用。通信はブラウザから直接行われます。<br>
+    逆引きが未設定のIPではホスト名は空になります。個人名はIPからは特定できません。
+  </footer>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const out = $('#out'), errBox = $('#err'), body = $('#body');
+
+const isV4 = s => /^(\d{1,3}\.){3}\d{1,3}$/.test(s) && s.split('.').every(o => +o <= 255);
+const isV6 = s => s.includes(':') && /^[0-9a-fA-F:.]+$/.test(s) && s.split(':').length >= 3;
+
+function expandV6(ip) {
+  ip = ip.toLowerCase();
+  if (ip.includes('.')) {
+    const i = ip.lastIndexOf(':');
+    const v = ip.slice(i + 1).split('.').map(Number);
+    ip = ip.slice(0, i + 1) + ((v[0] << 8) | v[1]).toString(16) + ':' +
+         ((v[2] << 8) | v[3]).toString(16);
+  }
+  const [l, r] = ip.split('::');
+  const left = l ? l.split(':') : [], right = r ? r.split(':') : [];
+  if (l !== undefined && r !== undefined) {
+    const fill = 8 - left.length - right.length;
+    if (fill < 0) return null;
+    return [...left, ...Array(fill).fill('0'), ...right];
+  }
+  return ip.split(':').length === 8 ? ip.split(':') : null;
+}
+
+function toArpa(ip) {
+  if (isV4(ip)) return ip.split('.').reverse().join('.') + '.in-addr.arpa';
+  const g = expandV6(ip);
+  if (!g) return null;
+  return g.map(x => x.padStart(4, '0')).join('').split('').reverse().join('.') + '.ip6.arpa';
+}
+
+async function ptr(ip) {
+  const name = toArpa(ip);
+  if (!name) return null;
+  const r = await fetch(
+    'https://cloudflare-dns.com/dns-query?name=' + encodeURIComponent(name) + '&type=PTR',
+    { headers: { accept: 'application/dns-json' } }
+  );
+  if (!r.ok) throw new Error('DNS ' + r.status);
+  const j = await r.json();
+  return (j.Answer || []).filter(a => a.type === 12)
+    .map(a => a.data.replace(/\.$/, ''));
+}
+
+async function geo(ip) {
+  const r = await fetch('https://ipwho.is/' + encodeURIComponent(ip));
+  const j = await r.json();
+  if (!j.success) throw new Error(j.message || 'lookup failed');
+  return j;
+}
+
+function row(k, v, cls = '') {
+  const dt = document.createElement('dt'); dt.textContent = k;
+  const dd = document.createElement('dd'); dd.textContent = v || '—';
+  if (cls) dd.className = cls;
+  if (!v) dd.className = 'none';
+  body.append(dt, dd);
+}
+
+async function run(ip) {
+  ip = ip.trim();
+  errBox.classList.remove('on');
+  out.classList.remove('on');
+  body.innerHTML = '';
+
+  if (!isV4(ip) && !isV6(ip)) {
+    errBox.textContent = 'IPv4 または IPv6 のアドレスを入力してください。';
+    errBox.classList.add('on');
+    return;
+  }
+
+  const btn = $('#go');
+  btn.disabled = true; btn.textContent = '…';
+
+  try {
+    const [hosts, g] = await Promise.all([
+      ptr(ip).catch(() => null),
+      geo(ip).catch(() => null)
+    ]);
+
+    $('#q').textContent = ip;
+    const c = g?.connection || {};
+
+    row('逆引きホスト名 (PTR)', hosts?.length ? hosts.join('\n') : '', hosts?.length ? 'big' : '');
+    row('組織 / ISP', c.isp || c.org);
+    row('ドメイン', c.domain);
+    row('ASN', c.asn ? 'AS' + c.asn : '');
+    row('国', [g?.country, g?.region, g?.city].filter(Boolean).join(' / '));
+    row('タイムゾーン', g?.timezone?.id);
+    row('座標', g?.latitude ? `${g.latitude}, ${g.longitude}` : '');
+    row('種別', g?.type);
+
+    out.classList.add('on');
+  } catch (e) {
+    errBox.textContent = '取得に失敗しました: ' + e.message;
+    errBox.classList.add('on');
+  } finally {
+    btn.disabled = false; btn.textContent = '調べる';
+  }
+}
+
+$('#go').onclick = () => run($('#ip').value);
+$('#ip').addEventListener('keydown', e => { if (e.key === 'Enter') run($('#ip').value); });
+$('#mine').onclick = async () => {
+  try {
+    const j = await fetch('https://ipwho.is/').then(r => r.json());
+    $('#ip').value = j.ip; run(j.ip);
+  } catch { errBox.textContent = '自分のIPを取得できませんでした。'; errBox.classList.add('on'); }
+};
+$('#copy').onclick = () => navigator.clipboard.writeText(body.innerText);
+</script>
+</body>
+</html>
